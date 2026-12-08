@@ -53,8 +53,16 @@ ARG BASE_IMAGE=registry.access.redhat.com/ubi9/ubi:9.8
 # ══════════════════════════════════════════════════════════════════════════════
 FROM ${BASE_IMAGE} AS repos
 
-ARG ROCKY_MIRROR=https://dl.rockylinux.org/pub/rocky
+# Rocky serves only the newest 9.x minor from pub/rocky; once a newer minor
+# ships, the pinned 9.8 tree moves permanently to the vault.  The vault is
+# therefore the stable default for 9.8.  While a minor is still current it is
+# served from https://dl.rockylinux.org/pub/rocky instead (override via
+# --build-arg ROCKY_MIRROR=... together with ROCKY_VERSION).
+ARG ROCKY_MIRROR=https://dl.rockylinux.org/vault/rocky
 ARG ROCKY_VERSION=9.8
+# The Rocky 9 signing key is not mirrored under the vault path, so it is a
+# separate ARG rather than derived from ROCKY_MIRROR.
+ARG ROCKY_GPGKEY_URL=https://dl.rockylinux.org/pub/rocky/RPM-GPG-KEY-Rocky-9
 ARG EPEL_RELEASE_URL=https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm
 
 RUN set -eux; \
@@ -72,7 +80,7 @@ COPY <<EOF /etc/yum.repos.d/rocky.repo
 name=Rocky Linux ${ROCKY_VERSION} - CRB
 baseurl=${ROCKY_MIRROR}/${ROCKY_VERSION}/CRB/\$basearch/os/
 gpgcheck=1
-gpgkey=${ROCKY_MIRROR}/RPM-GPG-KEY-Rocky-9
+gpgkey=${ROCKY_GPGKEY_URL}
 enabled=1
 priority=20
 
@@ -80,7 +88,7 @@ priority=20
 name=Rocky Linux ${ROCKY_VERSION} - BaseOS
 baseurl=${ROCKY_MIRROR}/${ROCKY_VERSION}/BaseOS/\$basearch/os/
 gpgcheck=1
-gpgkey=${ROCKY_MIRROR}/RPM-GPG-KEY-Rocky-9
+gpgkey=${ROCKY_GPGKEY_URL}
 enabled=1
 priority=30
 
@@ -88,7 +96,7 @@ priority=30
 name=Rocky Linux ${ROCKY_VERSION} - AppStream
 baseurl=${ROCKY_MIRROR}/${ROCKY_VERSION}/AppStream/\$basearch/os/
 gpgcheck=1
-gpgkey=${ROCKY_MIRROR}/RPM-GPG-KEY-Rocky-9
+gpgkey=${ROCKY_GPGKEY_URL}
 enabled=1
 priority=30
 EOF
