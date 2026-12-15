@@ -93,6 +93,7 @@ struct pipewire_output {
 
 	struct wl_event_source *finish_frame_timer;
 	struct wl_list link;
+	struct weston_size negotiated_size;
 };
 
 struct pipewire_head {
@@ -101,6 +102,7 @@ struct pipewire_head {
 };
 
 struct pipewire_frame_data {
+	struct weston_size size;
 	struct weston_renderbuffer *renderbuffer;
 	struct pipewire_memfd *memfd;
 	struct pipewire_dmabuf *dmabuf;
@@ -253,7 +255,8 @@ spa_pod_build_format(struct spa_pod_builder *builder,
 }
 
 static int
-pipewire_output_connect(struct pipewire_output *output)
+pipewire_output_connect(struct pipewire_output *output, int width, int height,
+			bool update)
 {
 	uint8_t buffer[1024];
 	struct spa_pod_builder builder =
@@ -266,16 +269,19 @@ pipewire_output_connect(struct pipewire_output *output)
 		/* TODO: Add support for modifier discovery and negotiation. */
 		uint64_t modifier[] = { DRM_FORMAT_MOD_LINEAR };
 		params[i++] = spa_pod_build_format(&builder,
-						   output->base.width, output->base.height,
+						   width, height,
 						   output->base.current_mode->refresh / 1000,
 						   output->pixel_format->format,
 						   modifier);
 	}
 
 	params[i++] = spa_pod_build_format(&builder,
-					   output->base.width, output->base.height,
+					   width, height,
 					   output->base.current_mode->refresh / 1000,
 					   output->pixel_format->format, NULL);
+
+	if (update)
+		return pw_stream_update_params(output->stream, params, i);
 
 	ret = pw_stream_connect(output->stream, PW_DIRECTION_OUTPUT, PW_ID_ANY,
 				PW_STREAM_FLAG_DRIVER |
@@ -385,7 +391,8 @@ pipewire_output_enable(struct weston_output *base)
 							     finish_frame_handler,
 							     output);
 
-	ret = pipewire_output_connect(output);
+	ret = pipewire_output_connect(output, output->base.width,
+				      output->base.height, false);
 	if (ret < 0)
 		goto err;
 
@@ -490,8 +497,8 @@ pipewire_output_create_dmabuf(struct pipewire_output *output)
 	uint64_t modifier[] = { DRM_FORMAT_MOD_LINEAR };
 
 	format = output->pixel_format;
-	width = output->base.width;
-	height = output->base.height;
+	width = output->negotiated_size.width;
+	height = output->negotiated_size.height;
 
 	linux_dmabuf_memory = renderer->dmabuf_alloc(renderer, width, height,
 						     format->format,
@@ -547,6 +554,8 @@ pipewire_output_stream_param_changed(void *data, uint32_t id,
 
 	width = video_info.info.raw.size.width;
 	height = video_info.info.raw.size.height;
+	output->negotiated_size.width = width;
+	output->negotiated_size.height = height;
 
 	/* Default to MemFd */
 	buffertype = SPA_DATA_MemFd;
@@ -608,8 +617,8 @@ pipewire_output_stream_add_buffer_pixman(struct pipewire_output *output,
 	void *ptr;
 
 	format = output->pixel_format;
-	width = output->base.width;
-	height = output->base.height;
+	width = output->negotiated_size.width;
+	height = output->negotiated_size.height;
 	stride = width * format->bpp / 8;
 	ptr = d[0].data;
 
@@ -638,8 +647,8 @@ pipewire_output_stream_add_buffer_gl(struct pipewire_output *output,
 							    dmabuf->linux_dmabuf_memory);
 
 	format = output->pixel_format;
-	width = output->base.width;
-	height = output->base.height;
+	width = output->negotiated_size.width;
+	height = output->negotiated_size.height;
 	ptr = d[0].data;
 
 	return renderer->gl->create_fbo(&output->base,
@@ -665,8 +674,8 @@ pipewire_output_create_memfd(struct pipewire_output *output)
 	memfd = xzalloc(sizeof *memfd);
 
 	format = output->pixel_format;
-	width = output->base.width;
-	height = output->base.height;
+	width = output->negotiated_size.width;
+	height = output->negotiated_size.height;
 	stride = width * format->bpp / 8;
 	size = height * stride;
 
@@ -742,7 +751,10 @@ pipewire_output_stream_add_buffer(void *data, struct pw_buffer *buffer)
 
 	pipewire_output_debug(output, "add buffer: %p", buffer);
 
+	weston_output_schedule_repaint(&output->base);
+
 	frame_data = xzalloc(sizeof *frame_data);
+	frame_data->size = output->negotiated_size;
 	buffer->user_data = frame_data;
 
 	if (buffertype & (1u << SPA_DATA_DmaBuf)) {
@@ -1047,7 +1059,10 @@ pipewire_output_repaint(struct weston_output *base)
 
 	pixman_region32_init(&damage);
 
-	if (pw_stream_get_state(output->stream, NULL) != PW_STREAM_STATE_STREAMING)
+	/* Wait until the consumer has accepted the current mode's size. */
+	if (pw_stream_get_state(output->stream, NULL) != PW_STREAM_STATE_STREAMING ||
+	    output->negotiated_size.width != base->current_mode->width ||
+	    output->negotiated_size.height != base->current_mode->height)
 		goto out;
 
 	weston_output_flush_damage_for_primary_plane(base, &damage);
@@ -1063,6 +1078,15 @@ pipewire_output_repaint(struct weston_output *base)
 	pipewire_output_debug(output, "dequeued buffer: %p", buffer);
 
 	frame_data = buffer->user_data;
+	if (frame_data->size.width != output->negotiated_size.width ||
+	    frame_data->size.height != output->negotiated_size.height) {
+		/* Leftover from an older negotiation: drop it, redraw later. */
+		buffer->buffer->datas[0].chunk->size = 0;
+		pw_stream_queue_buffer(output->stream, buffer);
+		base->full_repaint_needed = true;
+		weston_output_schedule_repaint(base);
+		goto out;
+	}
 	if (frame_data->renderbuffer)
 		ec->renderer->repaint_output(&output->base, &damage, frame_data->renderbuffer);
 	else
@@ -1137,6 +1161,11 @@ pipewire_switch_mode(struct weston_output *base, struct weston_mode *target_mode
 	fb_size.height = target_mode->height;
 
 	weston_renderer_resize_output(base, &fb_size, NULL);
+
+	/* Renegotiate so the stream's format and buffers follow the mode. */
+	if (base->enabled)
+		pipewire_output_connect(output, target_mode->width,
+					target_mode->height, true);
 
 	return 0;
 }
